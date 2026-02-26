@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import random
 
-#from transformer_block import Block
+from transformer_block import Block
 
 
 #print("Torch version:", torch.__version__)
@@ -35,10 +35,12 @@ vocab_size = len(words)
 word_to_idx = {w: i for i, w in enumerate(words)} # process 3
 #print (word_to_idx)
 
+idx2word = {i: w for w, i in word_to_idx.items()}
+
  # the process 2 and 3 are done by tekenizers in the real llm
 
 data = torch.tensor([word_to_idx[word] for word in text.split()], dtype=torch.long) # process 4
-print (data)
+#print (data)
 
 #print (len(data))
 
@@ -49,7 +51,7 @@ embedding_dim = 32 # dimension of the word embedding, done by embadding model in
 n_heads = 2 #how many attention heads we want to use in the multi-head attention mechanism
 n_layers = 2 # number of transformer blocks we want to stack
 lr =  1e-3 # learning rate for the optimizer
-epochs = 100 # number of training epochs
+epochs = 1500 # number of training epochs
 
 def get_batch(batch_size):
     ix = torch.randint(len(data) -block_size,(batch_size,)) 
@@ -68,18 +70,58 @@ class TinyGPT(nn.Module):
     def __init__(self):
         super().__init__()
         self.token_embedding = nn.Embedding(vocab_size, embedding_dim) 
-        # creates a iD vector for all the value in the vocab with the sise of embedding_dim
         self.position_embedding = nn.Embedding(block_size, embedding_dim)
-        #order of the woed matters
-        # the positional embedding helps tell the position of the word to the model.
-        self.ln_f = nn.LayerNorm(embedding_dim) # layer normalization to stabilize the training
-        self.head = nn.Linear(embedding_dim, vocab_size) # output layer to predict the next word
+        self.blocks = nn.ModuleList([
+            Block(embedding_dim, block_size, n_heads) for _ in range(n_layers)
+        ])
+        self.ln_f = nn.LayerNorm(embedding_dim)
+        self.head = nn.Linear(embedding_dim, vocab_size)
 
-    def forward(self, x):
-        B, T = x.shape # batch size and time steps
-        token_emb = self.token_embedding(x) # (B, T, embedding_dim)
-        pos_emb = self.position_embedding(torch.arange(T, device=x.device)) # (T, embedding_dim)
-        x = token_emb + pos_emb # combine token and position embeddings
-        x = self.ln_f(x) # apply layer normalization
-        logits = self.head(x) # compute logits for the next word prediction
+    def forward(self, idx, targets=None):
+        B, T = idx.shape
+        token_emb = self.token_embedding(idx)
+        pos_emb = self.position_embedding(torch.arange(T, device=idx.device))
+        x = token_emb + pos_emb
+        for block in self.blocks:
+            x = block(x)
+        x = self.ln_f(x)
+        logits = self.head(x)
+        loss = None
+        if targets is not None:
+            B, T, C = logits.shape
+            loss = F.cross_entropy(logits.view(B*T, C), targets.view(B*T))
+        return logits, loss
+    
+    def generate(self,idx,max_new_tokens):
+        for _ in range(max_new_tokens):
+            T = idx.size(1)
+            if T > block_size:
+                idx_cond = idx[:, -block_size:]
+            else:
+                idx_cond = idx
+            logits, _ = self.forward(idx_cond)
+            logits = logits[:, -1, :]
+            probs = F.softmax(logits, dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1)
+            idx = torch.cat((idx, next_token), dim=1)
+        return idx
+    # llm genetate one word at a time, so the loop runs = max_new_tokens times to generate the desired number of new tokens. each time it generates a new token, it appends it to the input sequence and uses the updated sequence to predict the next token in the next iteration.
         
+model = TinyGPT()
+optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+if __name__ == "__main__":
+    for epoch in range(epochs):
+        x, y = get_batch(16) # get a batch of training data
+        logits, loss = model(x, y) # forward pass through the model
+        optimizer.zero_grad() # clear previous gradients
+        loss.backward() # compute gradients
+        optimizer.step() # update model parameters
+
+        if epoch % 10 == 0:
+            print(f"Epoch {epoch}, Loss: {loss.item()}")
+
+    # Save the trained model
+    model_save_path = "tinygpt_model.pth"
+    torch.save(model.state_dict(), model_save_path)
+    print(f"Model saved to {model_save_path}")
